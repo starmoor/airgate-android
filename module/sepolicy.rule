@@ -1,0 +1,2 @@
+# Allow future Android UI app (untrusted_app) to connect to airgated Unix socket if permitted
+allow untrusted_app su unix_stream_socket connectto
