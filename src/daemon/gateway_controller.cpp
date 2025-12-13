@@ -12,9 +12,17 @@ namespace airgate {
 
 GatewayController::GatewayController(EventLoop& loop,
                                      ConfigStore& config,
-                                     RpcServer& rpc)
-    : loop_(loop), config_(config), rpc_(rpc), netlink_(loop) {
+                                     RpcServer& rpc,
+                                     std::string capture_dir)
+    : config_(config),
+      rpc_(rpc),
+      netlink_(loop),
+      capture_(loop, std::move(capture_dir)),
+      lan_services_(loop) {
   start_time_ = std::time(nullptr);
+  capture_.set_event_callback([this](const std::string& type, const Json& data) {
+    rpc_.broadcast_event(type, data);
+  });
 }
 
 GatewayController::~GatewayController() {
@@ -30,10 +38,13 @@ void GatewayController::shutdown() {
     netlink_.stop_watching();
     watching_netlink_ = false;
   }
+  capture_.stop_all();
+  lan_services_.stop_all();
   qos_.rollback();
   firewall_.rollback();
   routing_.rollback();
   tuning_.rollback();
+  radio_netcfg_.rollback();
   current_downstream_.clear();
   current_uplink_.clear();
 }
@@ -77,9 +88,17 @@ void GatewayController::reconcile() {
   Logger::set_enabled(enabled);
 
   if (!enabled) {
-    // Master Switch Invariant: zero listeners, zero kernel mutations when disabled.
     shutdown();
     return;
+  }
+
+  // PowerGuard check: pause heavy modules if custom threshold triggered
+  Json pwr = LinuxPowerGuard::read_power_state(config_.data().get("power"));
+  if (pwr.get("guard_triggered").as_bool(false) &&
+      pwr.get("pause_heavy_on_lpm").as_bool(true)) {
+    capture_.stop_all();
+    lan_services_.stop_all();
+    rpc_.broadcast_event("power.guard_triggered", pwr);
   }
 
   if (!watching_netlink_) {
@@ -97,8 +116,10 @@ void GatewayController::reconcile() {
   current_downstream_ = netlink_.detect_downstream_interface(ifaces, cfg_down);
   current_uplink_ = routing_.resolve_uplink(config_.data(), ifaces);
 
+  radio_netcfg_.apply_persistent_netconfig(config_.data());
+
   if (current_downstream_.empty()) {
-    // Hotspot is currently off: roll back active data-plane rules to save power/avoid stale rules
+    lan_services_.stop_all();
     qos_.rollback();
     firewall_.rollback();
     routing_.rollback();
@@ -110,15 +131,16 @@ void GatewayController::reconcile() {
   auto clients = collect_clients(current_downstream_);
   firewall_.apply(current_downstream_, current_uplink_, config_.data(), clients);
   qos_.apply(current_downstream_, config_.data().get("qos"));
+  lan_services_.reconcile(config_.data(), current_downstream_, current_uplink_);
 }
 
 RpcResult GatewayController::handle_rpc(const std::string& method,
                                         const Json& params,
-                                        int /*client_fd*/) {
+                                        int client_fd) {
   if (method == "system.ping") {
     Json res = Json::object();
     res["pong"] = true;
-    res["version"] = "0.1.0-android";
+    res["version"] = "0.2.0-android";
     res["platform"] = "android";
     res["pid"] = static_cast<int64_t>(::getpid());
     res["uptime_sec"] = static_cast<int64_t>(std::time(nullptr) - start_time_);
@@ -129,9 +151,7 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
   if (method == "system.reset") {
     shutdown();
     std::string err;
-    if (!config_.reset(&err)) {
-      return RpcResult::failure(-32003, err);
-    }
+    if (!config_.reset(&err)) return RpcResult::failure(-32003, err);
     rpc_.broadcast_event("system.reset", Json::object());
     return RpcResult::success(config_.data());
   }
@@ -142,9 +162,7 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
 
   if (method == "config.set") {
     std::string err;
-    if (!config_.apply_patch(params, &err)) {
-      return RpcResult::failure(-32602, err);
-    }
+    if (!config_.apply_patch(params, &err)) return RpcResult::failure(-32602, err);
     reconcile();
     Json res = config_.data();
     res["resolved_uplink"] = current_uplink_;
@@ -160,7 +178,6 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     std::string down_if = netlink_.detect_downstream_interface(ifaces, cfg_down);
     std::string up_if = routing_.resolve_uplink(config_.data(), ifaces);
     auto clients = down_if.empty() ? std::vector<ClientInfo>{} : collect_clients(down_if);
-
     std::string down_ip;
     for (const auto& i : ifaces) {
       if (i.name == down_if) down_ip = i.ipv4;
@@ -178,6 +195,7 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     res["clients_count"] = static_cast<int64_t>(clients.size());
     res["pbr_active_rules"] = static_cast<int64_t>(routing_.active_pbr_count());
     res["qos_active_rules"] = static_cast<int64_t>(qos_.active_rules());
+    res["capture_active"] = capture_.capture_status().get("active").as_bool(false);
     res["rss_kb"] = LinuxDiagnostics::current_rss_kb();
     return RpcResult::success(std::move(res));
   }
@@ -272,11 +290,8 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     std::string alias = params.get("alias").as_string("");
     if (mac.empty()) return RpcResult::failure(-32602, "missing mac");
     Json aliases = config_.data().get("clients").get("aliases");
-    if (alias.empty()) {
-      aliases.as_object_mut().erase(mac);
-    } else {
-      aliases[mac] = alias;
-    }
+    if (alias.empty()) aliases.as_object_mut().erase(mac);
+    else aliases[mac] = alias;
     Json patch = Json::object();
     Json cl = Json::object();
     cl["aliases"] = std::move(aliases);
@@ -286,7 +301,7 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     return RpcResult::success(config_.data().get("clients"));
   }
 
-  // Android-native Per-Client PBR RPCs
+  // Android PBR & QoS
   if (method == "pbr.set" || method == "pbr.clear") {
     Json patch = Json::object();
     Json pbr = Json::object();
@@ -304,7 +319,6 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     return RpcResult::success(config_.data().get("pbr"));
   }
 
-  // Android-native Per-Client QoS & Weak-Network Lab RPCs
   if (method == "qos.set" || method == "qos.clear") {
     Json patch = Json::object();
     Json qos = Json::object();
@@ -323,12 +337,189 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     return RpcResult::success(config_.data().get("qos"));
   }
 
+  // Redirect / DNS override / DNAT Port Forward
+  if (method == "redirect.set" || method == "redirect.clear") {
+    Json patch = Json::object();
+    Json r = Json::object();
+    r["enabled"] = (method == "redirect.set");
+    r["rules"] = (method == "redirect.set" && params.has("rules")) ? params.get("rules") : Json::array();
+    patch["redirect"] = std::move(r);
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(config_.data().get("redirect"));
+  }
+
+  if (method == "dns_override.set" || method == "dns_override.clear") {
+    Json patch = Json::object();
+    Json d = Json::object();
+    d["enabled"] = (method == "dns_override.set");
+    d["server"] = (method == "dns_override.set") ? params.get("server").as_string("") : "";
+    d["port"] = (method == "dns_override.set") ? params.get("port").as_int(53) : 53;
+    patch["dns_override"] = std::move(d);
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(config_.data().get("dns_override"));
+  }
+
+  if (method == "forward.set" || method == "forward.clear") {
+    Json patch = Json::object();
+    patch["port_forwards"] = (method == "forward.set" && params.has("rules"))
+                                 ? params.get("rules")
+                                 : Json::array();
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(config_.data().get("port_forwards"));
+  }
+
+  // Packet Capture & DNS/TLS SNI Snooping
+  if (method == "capture.start") {
+    std::string iface = params.get("interface").as_string(current_downstream_);
+    int timeout = static_cast<int>(params.get("timeout_sec").as_int(60));
+    int64_t max_b = params.get("max_bytes").as_int(20 * 1024 * 1024);
+    std::string out_p = params.get("output_path").as_string("");
+    return RpcResult::success(capture_.start_file_capture(iface, timeout, max_b, out_p));
+  }
+  if (method == "capture.stop") return RpcResult::success(capture_.stop_file_capture());
+  if (method == "capture.status") return RpcResult::success(capture_.capture_status());
+  if (method == "capture.files") return RpcResult::success(capture_.list_capture_files());
+  if (method == "capture.delete") {
+    return RpcResult::success(capture_.delete_capture_file(params.get("name").as_string("")));
+  }
+  if (method == "capture.stream") {
+    std::string iface = params.get("interface").as_string(current_downstream_);
+    int snaplen = static_cast<int>(params.get("snaplen").as_int(65535));
+    Json handshake;
+    std::string err;
+    if (!capture_.start_live_stream(client_fd, iface, snaplen, handshake, err)) {
+      return RpcResult::failure(-32003, err);
+    }
+    RpcResult r = RpcResult::success(std::move(handshake));
+    r.detached_raw_fd = true;
+    return r;
+  }
+
+  if (method == "dns_snoop.start") {
+    return RpcResult::success(capture_.start_dns_snoop(
+        params.get("interface").as_string(current_downstream_),
+        static_cast<int>(params.get("timeout_sec").as_int(300))));
+  }
+  if (method == "dns_snoop.stop") return RpcResult::success(capture_.stop_dns_snoop());
+  if (method == "dns_snoop.status") return RpcResult::success(capture_.dns_snoop_status());
+  if (method == "dns_snoop.logs") {
+    return RpcResult::success(capture_.dns_snoop_logs(static_cast<int>(params.get("limit").as_int(100))));
+  }
+
+  if (method == "tls_snoop.start") {
+    return RpcResult::success(capture_.start_tls_snoop(
+        params.get("interface").as_string(current_downstream_),
+        static_cast<int>(params.get("timeout_sec").as_int(300))));
+  }
+  if (method == "tls_snoop.stop") return RpcResult::success(capture_.stop_tls_snoop());
+  if (method == "tls_snoop.status") return RpcResult::success(capture_.tls_snoop_status());
+  if (method == "tls_snoop.logs") {
+    return RpcResult::success(capture_.tls_snoop_logs(static_cast<int>(params.get("limit").as_int(100))));
+  }
+  if (method == "tls_snoop.clear") {
+    capture_.clear_tls_snoop_logs();
+    return RpcResult::success(capture_.tls_snoop_status());
+  }
+
+  // LAN Services: Local .lan DNS, mDNS, NAT-PMP, L2 Bridge
+  if (method == "local_dns.status") return RpcResult::success(lan_services_.local_dns_status(config_.data()));
+  if (method == "local_dns.set") {
+    Json patch = Json::object();
+    patch["local_dns"] = params;
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(lan_services_.local_dns_status(config_.data()));
+  }
+  if (method == "local_dns.host_set" || method == "local_dns.host_delete") {
+    std::string host = params.get("host").as_string("");
+    if (host.empty()) return RpcResult::failure(-32602, "missing host");
+    Json hosts = config_.data().get("local_dns").get("hosts");
+    if (method == "local_dns.host_delete") hosts.as_object_mut().erase(host);
+    else hosts[host] = params.get("ip").as_string("");
+    Json patch = Json::object();
+    Json ld = Json::object();
+    ld["hosts"] = std::move(hosts);
+    patch["local_dns"] = std::move(ld);
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(lan_services_.local_dns_status(config_.data()));
+  }
+
+  if (method == "mdns.status") return RpcResult::success(lan_services_.mdns_status(config_.data()));
+  if (method == "mdns.set") {
+    Json patch = Json::object();
+    Json net = Json::object();
+    net["mdns_reflector_enabled"] = params.get("enabled").as_bool(false);
+    patch["network"] = std::move(net);
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(lan_services_.mdns_status(config_.data()));
+  }
+
+  if (method == "natpmp.status") return RpcResult::success(lan_services_.natpmp_status(config_.data()));
+  if (method == "natpmp.set") {
+    Json patch = Json::object();
+    patch["natpmp"] = params;
+    std::string err;
+    if (!config_.apply_patch(patch, &err)) return RpcResult::failure(-32003, err);
+    reconcile();
+    return RpcResult::success(lan_services_.natpmp_status(config_.data()));
+  }
+  if (method == "natpmp.clear") {
+    lan_services_.clear_natpmp_leases();
+    return RpcResult::success(lan_services_.natpmp_status(config_.data()));
+  }
+
+  if (method == "bridge.info") {
+    return RpcResult::success(lan_services_.bridge_info(params.get("bridge").as_string(current_downstream_)));
+  }
+  if (method == "bridge.attach_usb") {
+    return RpcResult::success(lan_services_.bridge_attach_usb(
+        params.get("bridge").as_string(current_downstream_),
+        params.get("interface").as_string(""),
+        params.get("attached").as_bool(true)));
+  }
+
+  // RF Telemetry, Hotspot & Wi-Fi Direct Repeater, MAC Override
+  if (method == "wifi.radio") {
+    return RpcResult::success(LinuxRadioAndNetConfig::wifi_radio(params.get("interface").as_string("wlan0")));
+  }
+  if (method == "wifi.scan") {
+    return RpcResult::success(LinuxRadioAndNetConfig::wifi_scan(params.get("interface").as_string("wlan0")));
+  }
+  if (method == "cellular.radio") return RpcResult::success(LinuxRadioAndNetConfig::cellular_radio());
+  if (method == "hotspot.set") {
+    return RpcResult::success(LinuxRadioAndNetConfig::hotspot_set(params.get("enabled").as_bool(true)));
+  }
+  if (method == "hotspot.wireless") {
+    return RpcResult::success(LinuxRadioAndNetConfig::hotspot_wireless(config_.data(), current_downstream_));
+  }
+  if (method == "hotspot.p2p_repeater") {
+    return RpcResult::success(LinuxRadioAndNetConfig::hotspot_p2p_repeater(params.get("enabled").as_bool(true)));
+  }
+  if (method == "interface.set_mac") {
+    return RpcResult::success(radio_netcfg_.set_mac(
+        params.get("interface").as_string(""), params.get("mac").as_string("random")));
+  }
+  if (method == "interface.restore_mac") {
+    return RpcResult::success(radio_netcfg_.restore_mac(params.get("interface").as_string("")));
+  }
+
+  // Kernel Tuning, Conntrack & Diagnostics
   if (method == "gateway.tuning") {
     Json res = tuning_.inspect();
     res["config"] = config_.data().get("gateway");
     return RpcResult::success(std::move(res));
   }
-
   if (method == "gateway.set_tuning") {
     Json patch = Json::object();
     patch["gateway"] = params;
@@ -337,12 +528,10 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     reconcile();
     return RpcResult::success(tuning_.inspect());
   }
-
   if (method == "pf.states" || method == "conntrack.states") {
-    std::string ip = params.get("ip").as_string("");
-    std::string proto = params.get("proto").as_string("");
-    int limit = static_cast<int>(params.get("limit").as_int(200));
-    auto states = firewall_.read_conntrack(ip, proto, limit);
+    auto states = firewall_.read_conntrack(
+        params.get("ip").as_string(""), params.get("proto").as_string(""),
+        static_cast<int>(params.get("limit").as_int(200)));
     Json arr = Json::array();
     for (const auto& s : states) {
       Json o = Json::object();
@@ -361,26 +550,40 @@ RpcResult GatewayController::handle_rpc(const std::string& method,
     res["states"] = std::move(arr);
     return RpcResult::success(std::move(res));
   }
-
   if (method == "network.probe") {
-    std::string host = params.get("host").as_string("223.5.5.5");
-    int port = static_cast<int>(params.get("port").as_int(443));
-    std::string iface = params.get("interface").as_string("");
-    int timeout_ms = static_cast<int>(params.get("timeout_ms").as_int(2000));
-    return RpcResult::success(LinuxDiagnostics::tcp_probe(host, port, iface, timeout_ms));
+    return RpcResult::success(LinuxDiagnostics::tcp_probe(
+        params.get("host").as_string("223.5.5.5"),
+        static_cast<int>(params.get("port").as_int(443)),
+        params.get("interface").as_string(""),
+        static_cast<int>(params.get("timeout_ms").as_int(2000))));
   }
-
+  if (method == "network.ping") {
+    return RpcResult::success(LinuxDiagnostics::ping(
+        params.get("host").as_string("223.5.5.5"),
+        params.get("interface").as_string(""),
+        static_cast<int>(params.get("count").as_int(4)),
+        static_cast<int>(params.get("timeout_ms").as_int(1500))));
+  }
+  if (method == "network.egress") {
+    return RpcResult::success(LinuxDiagnostics::egress_stun(params.get("interface").as_string("")));
+  }
+  if (method == "network.routes") return RpcResult::success(LinuxDiagnostics::routes_table());
+  if (method == "lan.ports") {
+    return RpcResult::success(LinuxDiagnostics::lan_ports(
+        params.get("host").as_string("127.0.0.1"),
+        params.get("ports").as_string(""),
+        static_cast<int>(params.get("timeout_ms").as_int(600)),
+        params.get("interface").as_string("")));
+  }
   if (method == "network.wol") {
-    std::string mac = params.get("mac").as_string("");
-    std::string bcast = params.get("broadcast").as_string("255.255.255.255");
-    int port = static_cast<int>(params.get("port").as_int(9));
-    return RpcResult::success(LinuxDiagnostics::send_wol(mac, bcast, port));
+    return RpcResult::success(LinuxDiagnostics::send_wol(
+        params.get("mac").as_string(""),
+        params.get("broadcast").as_string("255.255.255.255"),
+        static_cast<int>(params.get("port").as_int(9))));
   }
-
   if (method == "power.status") {
     return RpcResult::success(LinuxPowerGuard::read_power_state(config_.data().get("power")));
   }
-
   if (method == "power.set") {
     Json patch = Json::object();
     patch["power"] = params;

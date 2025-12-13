@@ -87,6 +87,24 @@ Json ConfigStore::default_config() {
   power["pause_heavy_on_lpm"] = true;
   cfg["power"] = std::move(power);
 
+  Json local_dns = Json::object();
+  local_dns["enabled"] = false;
+  local_dns["domain"] = "lan";
+  local_dns["listen_port"] = 5354;
+  local_dns["upstream"] = "223.5.5.5";
+  local_dns["hosts"] = Json::object();
+  cfg["local_dns"] = std::move(local_dns);
+
+  Json natpmp = Json::object();
+  natpmp["enabled"] = false;
+  cfg["natpmp"] = std::move(natpmp);
+
+  Json network = Json::object();
+  network["mdns_reflector_enabled"] = false;
+  network["static_routes"] = Json::array();
+  network["static_arp"] = Json::array();
+  cfg["network"] = std::move(network);
+
   Json telemetry = Json::object();
   telemetry["enabled"] = false;
   cfg["telemetry"] = std::move(telemetry);

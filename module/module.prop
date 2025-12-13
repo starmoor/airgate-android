@@ -1,6 +1,6 @@
 id=airgate
 name=AirGate
-version=v0.1.0
-versionCode=100
+version=v0.2.0
+versionCode=200
 author=starmoor
 description=Ultra-low-power programmable mobile network gateway, multi-uplink router, per-client PBR/QoS, and kernel tuner for Android.

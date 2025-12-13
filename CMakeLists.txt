@@ -44,6 +44,9 @@ set(DAEMON_SOURCES
   src/daemon/linux_tuning.cpp
   src/daemon/linux_diagnostics.cpp
   src/daemon/linux_power_guard.cpp
+  src/daemon/linux_capture.cpp
+  src/daemon/linux_lan_services.cpp
+  src/daemon/linux_radio.cpp
 )
 
 add_library(airgate_common STATIC ${COMMON_SOURCES})

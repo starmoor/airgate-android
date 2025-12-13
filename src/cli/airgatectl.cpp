@@ -1,6 +1,7 @@
 #include "common/json.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/socket.h>
@@ -27,6 +28,16 @@ int connect_unix(const std::string& path) {
   return fd;
 }
 
+bool send_rpc_line(int fd, const std::string& method, const airgate::Json& params) {
+  airgate::Json req = airgate::Json::object();
+  req["jsonrpc"] = "2.0";
+  req["id"] = 1;
+  req["method"] = method;
+  req["params"] = params;
+  std::string line = req.dump() + "\n";
+  return ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+}
+
 bool rpc_call(const std::string& socket_path,
               const std::string& method,
               const airgate::Json& params,
@@ -37,16 +48,7 @@ bool rpc_call(const std::string& socket_path,
     err = "cannot connect to airgated at " + socket_path;
     return false;
   }
-
-  airgate::Json req = airgate::Json::object();
-  req["jsonrpc"] = "2.0";
-  req["id"] = 1;
-  req["method"] = method;
-  req["params"] = params;
-  std::string line = req.dump() + "\n";
-
-  ssize_t w = ::write(fd, line.data(), line.size());
-  if (w != static_cast<ssize_t>(line.size())) {
+  if (!send_rpc_line(fd, method, params)) {
     ::close(fd);
     err = "write failed";
     return false;
@@ -66,9 +68,7 @@ bool rpc_call(const std::string& socket_path,
   }
   ::close(fd);
 
-  if (!airgate::Json::parse(resp, out, &err)) {
-    return false;
-  }
+  if (!airgate::Json::parse(resp, out, &err)) return false;
   if (out.has("error")) {
     err = out.get("error").get("message").as_string("RPC error");
     return false;
@@ -76,28 +76,72 @@ bool rpc_call(const std::string& socket_path,
   return true;
 }
 
+int run_stream_mode(const std::string& socket_path,
+                    const std::string& method,
+                    const airgate::Json& params,
+                    bool raw_binary) {
+  int fd = connect_unix(socket_path);
+  if (fd < 0) {
+    std::fprintf(stderr, "Error: cannot connect to airgated at %s\n", socket_path.c_str());
+    return 1;
+  }
+  if (!send_rpc_line(fd, method, params)) {
+    ::close(fd);
+    return 1;
+  }
+
+  // Read first handshake line
+  std::string line;
+  char c = 0;
+  while (::read(fd, &c, 1) == 1) {
+    if (c == '\n') break;
+    line.push_back(c);
+  }
+  airgate::Json hs;
+  if (!airgate::Json::parse(line, hs) || hs.has("error")) {
+    std::fprintf(stderr, "Error: %s\n", line.c_str());
+    ::close(fd);
+    return 1;
+  }
+
+  if (!raw_binary) {
+    std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
+  }
+
+  char buf[8192];
+  while (true) {
+    ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n <= 0) break;
+    ssize_t w = ::write(STDOUT_FILENO, buf, static_cast<size_t>(n));
+    if (w <= 0) break;
+  }
+  ::close(fd);
+  return 0;
+}
+
 void print_usage() {
   std::printf(
       "Usage: airgatectl [--json] [--socket PATH] <command> [args...]\n"
-      "Commands:\n"
-      "  ping                          Check daemon liveness & RSS memory\n"
-      "  status                        Show gateway status\n"
-      "  enable | disable              Toggle AirGate master switch\n"
+      "Core:\n"
+      "  ping | status | enable | disable | reset | watch\n"
       "  uplink <auto|wifi|vpn|usb|native> [iface]\n"
-      "  link list                     List network interfaces\n"
-      "  clients                       List connected downstream clients\n"
-      "  block <ip> | unblock <ip>     Block or unblock a client IP\n"
-      "  pbr set <client_ip> <uplink>  Route a specific client via uplink\n"
-      "  pbr clear                     Clear per-client PBR rules\n"
-      "  qos set <ip> <down_kbps> [delay_ms] [loss_pct]\n"
-      "  qos clear                     Clear per-client QoS/netem rules\n"
-      "  tuning show                   Show Linux kernel network tuning\n"
-      "  tuning cc <bbr|cubic>         Set TCP congestion control\n"
-      "  tuning ttl <0|65>             Set carrier hotspot TTL spoof\n"
-      "  states [--ip IP]              Inspect kernel conntrack table\n"
-      "  topology                      Show smart 3-tier topology JSON\n"
-      "  power                         Show battery & power guard state\n"
-      "  reset                         Reset all AirGate settings & rollback\n");
+      "  link list | clients | block <ip> | unblock <ip> | topology\n"
+      "Android PBR & QoS:\n"
+      "  pbr set <client_ip> <uplink> | pbr clear\n"
+      "  qos set <ip> <down_kbps> [delay_ms] [loss_pct] | qos clear\n"
+      "Kernel & Radio:\n"
+      "  tuning show | tuning cc <bbr|cubic> | tuning ttl <0|65>\n"
+      "  wifi radio [if] | wifi scan [if] | cellular radio | hotspot <on|off|p2p-on|p2p-off>\n"
+      "  mac set <iface> <mac|random> | mac restore <iface>\n"
+      "LAN Services:\n"
+      "  local-dns <status|on|off> | local-dns host <name> <ip>\n"
+      "  mdns <status|on|off> | natpmp <status|on|off|clear> | bridge show [br]\n"
+      "Capture & Diagnostics:\n"
+      "  capture start [if] [sec] | capture stop | capture status | capture stream [if]\n"
+      "  dns-snoop <start|stop|status|logs> [if] | tls-snoop <start|stop|status|logs> [if]\n"
+      "  states [--ip IP] | routes | egress [if] | ping <host> [if] | ports <host> [spec]\n"
+      "  wol <mac> [broadcast] | power\n");
 }
 
 }  // namespace
@@ -122,34 +166,39 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  std::string method;
-  airgate::Json params = airgate::Json::object();
   const std::string& cmd = args[0];
+  airgate::Json params = airgate::Json::object();
 
-  if (cmd == "ping") {
-    method = "system.ping";
-  } else if (cmd == "status") {
-    method = "gateway.status";
-  } else if (cmd == "enable" || cmd == "disable") {
+  // Long-lived streaming modes
+  if (cmd == "watch") {
+    return run_stream_mode(socket_path, "events.subscribe", params, false);
+  }
+  if (cmd == "capture" && args.size() >= 2 && args[1] == "stream") {
+    if (args.size() >= 3) params["interface"] = args[2];
+    return run_stream_mode(socket_path, "capture.stream", params, true);
+  }
+
+  std::string method;
+  if (cmd == "ping") method = "system.ping";
+  else if (cmd == "status") method = "gateway.status";
+  else if (cmd == "enable" || cmd == "disable") {
     method = "config.set";
     params["enabled"] = (cmd == "enable");
-  } else if (cmd == "uplink" && args.size() >= 2) {
+  } else if (cmd == "reset") method = "system.reset";
+  else if (cmd == "uplink" && args.size() >= 2) {
     method = "config.set";
     airgate::Json u = airgate::Json::object();
     u["mode"] = args[1];
     if (args.size() >= 3) u["interface"] = args[2];
     params["uplink"] = std::move(u);
-  } else if (cmd == "link") {
-    method = "network.interfaces";
-  } else if (cmd == "clients") {
-    method = "clients.list";
-  } else if ((cmd == "block" || cmd == "unblock") && args.size() >= 2) {
+  } else if (cmd == "link") method = "network.interfaces";
+  else if (cmd == "clients") method = "clients.list";
+  else if ((cmd == "block" || cmd == "unblock") && args.size() >= 2) {
     method = (cmd == "block") ? "clients.block" : "clients.unblock";
     params["ip"] = args[1];
   } else if (cmd == "pbr" && args.size() >= 2) {
-    if (args[1] == "clear") {
-      method = "pbr.clear";
-    } else if (args[1] == "set" && args.size() >= 4) {
+    if (args[1] == "clear") method = "pbr.clear";
+    else if (args[1] == "set" && args.size() >= 4) {
       method = "pbr.set";
       airgate::Json rules = airgate::Json::array();
       airgate::Json r = airgate::Json::object();
@@ -158,14 +207,10 @@ int main(int argc, char** argv) {
       rules.push_back(std::move(r));
       params["enabled"] = true;
       params["rules"] = std::move(rules);
-    } else {
-      print_usage();
-      return 2;
     }
   } else if (cmd == "qos" && args.size() >= 2) {
-    if (args[1] == "clear") {
-      method = "qos.clear";
-    } else if (args[1] == "set" && args.size() >= 4) {
+    if (args[1] == "clear") method = "qos.clear";
+    else if (args[1] == "set" && args.size() >= 4) {
       method = "qos.set";
       airgate::Json rules = airgate::Json::array();
       airgate::Json r = airgate::Json::object();
@@ -176,35 +221,101 @@ int main(int argc, char** argv) {
       rules.push_back(std::move(r));
       params["enabled"] = true;
       params["rules"] = std::move(rules);
-    } else {
-      print_usage();
-      return 2;
     }
   } else if (cmd == "tuning" && args.size() >= 2) {
-    if (args[1] == "show") {
-      method = "gateway.tuning";
-    } else if (args[1] == "cc" && args.size() >= 3) {
+    if (args[1] == "show") method = "gateway.tuning";
+    else if (args[1] == "cc" && args.size() >= 3) {
       method = "gateway.set_tuning";
       params["tcp_cc"] = args[2];
     } else if (args[1] == "ttl" && args.size() >= 3) {
       method = "gateway.set_tuning";
       params["ttl_fix"] = std::atoi(args[2].c_str());
-    } else {
-      print_usage();
-      return 2;
     }
+  } else if (cmd == "wifi" && args.size() >= 2) {
+    method = (args[1] == "scan") ? "wifi.scan" : "wifi.radio";
+    if (args.size() >= 3) params["interface"] = args[2];
+  } else if (cmd == "cellular") {
+    method = "cellular.radio";
+  } else if (cmd == "hotspot" && args.size() >= 2) {
+    if (args[1] == "on" || args[1] == "off") {
+      method = "hotspot.set";
+      params["enabled"] = (args[1] == "on");
+    } else if (args[1] == "p2p-on" || args[1] == "p2p-off") {
+      method = "hotspot.p2p_repeater";
+      params["enabled"] = (args[1] == "p2p-on");
+    }
+  } else if (cmd == "mac" && args.size() >= 3) {
+    if (args[1] == "set" && args.size() >= 4) {
+      method = "interface.set_mac";
+      params["interface"] = args[2];
+      params["mac"] = args[3];
+    } else if (args[1] == "restore") {
+      method = "interface.restore_mac";
+      params["interface"] = args[2];
+    }
+  } else if (cmd == "local-dns" && args.size() >= 2) {
+    if (args[1] == "status") method = "local_dns.status";
+    else if (args[1] == "on" || args[1] == "off") {
+      method = "local_dns.set";
+      params["enabled"] = (args[1] == "on");
+    } else if (args[1] == "host" && args.size() >= 4) {
+      method = "local_dns.host_set";
+      params["host"] = args[2];
+      params["ip"] = args[3];
+    }
+  } else if (cmd == "mdns" && args.size() >= 2) {
+    if (args[1] == "status") method = "mdns.status";
+    else if (args[1] == "on" || args[1] == "off") {
+      method = "mdns.set";
+      params["enabled"] = (args[1] == "on");
+    }
+  } else if (cmd == "natpmp" && args.size() >= 2) {
+    if (args[1] == "status") method = "natpmp.status";
+    else if (args[1] == "clear") method = "natpmp.clear";
+    else if (args[1] == "on" || args[1] == "off") {
+      method = "natpmp.set";
+      params["enabled"] = (args[1] == "on");
+    }
+  } else if (cmd == "bridge") {
+    method = "bridge.info";
+    if (args.size() >= 3) params["bridge"] = args[2];
+  } else if (cmd == "capture" && args.size() >= 2) {
+    if (args[1] == "start") {
+      method = "capture.start";
+      if (args.size() >= 3) params["interface"] = args[2];
+      if (args.size() >= 4) params["timeout_sec"] = std::atoi(args[3].c_str());
+    } else if (args[1] == "stop") method = "capture.stop";
+    else if (args[1] == "status") method = "capture.status";
+    else if (args[1] == "files") method = "capture.files";
+  } else if ((cmd == "dns-snoop" || cmd == "tls-snoop") && args.size() >= 2) {
+    std::string prefix = (cmd == "dns-snoop") ? "dns_snoop." : "tls_snoop.";
+    method = prefix + args[1];
+    if (args.size() >= 3) params["interface"] = args[2];
   } else if (cmd == "states") {
     method = "conntrack.states";
     for (size_t i = 1; i + 1 < args.size(); ++i) {
       if (args[i] == "--ip") params["ip"] = args[i + 1];
     }
-  } else if (cmd == "topology") {
-    method = "network.topology";
-  } else if (cmd == "power") {
-    method = "power.status";
-  } else if (cmd == "reset") {
-    method = "system.reset";
-  } else {
+  } else if (cmd == "routes") method = "network.routes";
+  else if (cmd == "egress") {
+    method = "network.egress";
+    if (args.size() >= 2) params["interface"] = args[1];
+  } else if (cmd == "ping" && args.size() >= 2) {
+    method = "network.ping";
+    params["host"] = args[1];
+    if (args.size() >= 3) params["interface"] = args[2];
+  } else if (cmd == "ports" && args.size() >= 2) {
+    method = "lan.ports";
+    params["host"] = args[1];
+    if (args.size() >= 3) params["ports"] = args[2];
+  } else if (cmd == "wol" && args.size() >= 2) {
+    method = "network.wol";
+    params["mac"] = args[1];
+    if (args.size() >= 3) params["broadcast"] = args[2];
+  } else if (cmd == "topology") method = "network.topology";
+  else if (cmd == "power") method = "power.status";
+
+  if (method.empty()) {
     print_usage();
     return 2;
   }
@@ -217,14 +328,7 @@ int main(int argc, char** argv) {
   }
 
   const airgate::Json& result = resp.get("result");
-  if (json_mode || cmd == "topology" || cmd == "tuning" || cmd == "states" ||
-      cmd == "link" || cmd == "clients" || cmd == "power" || cmd == "pbr" ||
-      cmd == "qos" || cmd == "reset") {
-    std::printf("%s\n", result.dump(2).c_str());
-    return 0;
-  }
-
-  if (cmd == "status") {
+  if (!json_mode && cmd == "status") {
     std::printf("AirGate Android (%s)\n",
                 result.get("enabled").as_bool() ? "ENABLED" : "DISABLED");
     std::printf("  Hotspot   : %s (%s %s)\n",
