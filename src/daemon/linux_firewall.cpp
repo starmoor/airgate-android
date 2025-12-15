@@ -95,9 +95,16 @@ bool LinuxFirewall::apply(const std::string& downstream_if,
     ipt({"-t", "nat", "-A", "AIRGATE_NAT", "-o", u, "-j", "MASQUERADE"});
   }
 
-  // DNS override
+  // Local .lan DNS redirect (takes priority over generic dns_override when enabled)
+  const Json& ldns = config.get("local_dns");
   const Json& dns = config.get("dns_override");
-  if (dns.get("enabled").as_bool(false) && !dns.get("server").as_string("").empty()) {
+  if (ldns.get("enabled").as_bool(false)) {
+    std::string port_s = std::to_string(ldns.get("listen_port").as_int(5354));
+    ipt({"-t", "nat", "-A", "AIRGATE_PREROUTING", "-i", downstream_if,
+         "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", port_s});
+    ipt({"-t", "nat", "-A", "AIRGATE_PREROUTING", "-i", downstream_if,
+         "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", port_s});
+  } else if (dns.get("enabled").as_bool(false) && !dns.get("server").as_string("").empty()) {
     std::string dst = dns.get("server").as_string() + ":" +
                       std::to_string(dns.get("port").as_int(53));
     ipt({"-t", "nat", "-A", "AIRGATE_PREROUTING", "-i", downstream_if,
